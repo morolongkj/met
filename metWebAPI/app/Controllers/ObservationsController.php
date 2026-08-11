@@ -35,8 +35,10 @@ class ObservationsController extends ResourceController
         $sortField = $this->request->getVar('sortField') ?? 'created_at';
         $sortOrder = $this->request->getVar('sortOrder') ?? 'DESC';
 
-        $where             = [];
-        $observationsCount = 0;
+        $where              = [];
+        $observationsCount  = 0;
+        $selectedThreshold  = null;
+        $selectedStationId  = $filters['station_id'] ?? null;
 
         // Apply station_id and measure_id filters if provided
         if (isset($filters['station_id'])) {
@@ -46,11 +48,9 @@ class ObservationsController extends ResourceController
             $where['measure_id'] = $filters['measure_id'];
         }
 
-        // Get timestamp for 10 minutes ago (ensure correct timezone)
-        $tenMinutesAgo = date('Y-m-d H:i:s', strtotime('-10 minutes'));
+        $measureIds = $this->parseMeasureIds($filters['measure_ids'] ?? null);
 
-        // Ensure filtering by recent data (last 10 min) is always applied
-        $where['record_date >='] = $tenMinutesAgo;
+        $recentThresholds = $this->buildRecentThresholds();
 
         // Handle closest station based on latitude and longitude, but only if station_id is NOT provided
         if (! isset($filters['station_id']) && isset($filters['latitude']) && isset($filters['longitude'])) {
@@ -69,25 +69,84 @@ class ObservationsController extends ResourceController
                 ->orderBy('distance', 'ASC')
                 ->findAll();
 
-            // Iterate through stations to find the first one with observations
-            foreach ($stations as $station) {
-                $tempWhere               = $where; // Preserve original filters
-                $tempWhere['station_id'] = $station['id'];
+            foreach ($recentThresholds as $threshold) {
+                $bestStationId    = null;
+                $bestMeasureCount = -1;
 
-                // Check if there are observations for this station within the last 10 minutes
-                $observationsCount = $this->model->where($tempWhere)->countAllResults(true);
+                foreach ($stations as $station) {
+                    if ($station['status'] !== 'N') {
+                        continue;
+                    }
 
-                if ($observationsCount > 0 && $station['status'] == 'N') {
-                    $where['station_id'] = $station['id']; // Use first station with data
+                    $tempWhere                    = $where;
+                    $tempWhere['station_id']      = $station['id'];
+                    $tempWhere['record_date >=']  = $threshold;
+
+                    $query = $this->model->where($tempWhere);
+                    if (! empty($measureIds)) {
+                        $query = $query->whereIn('measure_id', $measureIds);
+                    }
+
+                    $stationObservations = $query->findAll();
+                    $observationsCount   = count($stationObservations);
+
+                    if ($observationsCount > 0) {
+                        if (empty($measureIds)) {
+                            $selectedStationId = $station['id'];
+                            $selectedThreshold = $threshold;
+                            break 2;
+                        }
+
+                        $distinctMeasureCount = count(array_unique(array_column($stationObservations, 'measure_id')));
+
+                        if ($distinctMeasureCount > $bestMeasureCount) {
+                            $bestMeasureCount = $distinctMeasureCount;
+                            $bestStationId    = $station['id'];
+                        }
+                    }
+                }
+
+                if ($bestStationId !== null) {
+                    $selectedStationId = $bestStationId;
+                    $selectedThreshold = $threshold;
                     break;
                 }
             }
 
-            // If no nearby station has observations, return an error
-            if ($observationsCount === 0) {
+            if ($selectedStationId === null) {
                 return $this->respond([
                     'status'  => false,
-                    'message' => 'No observations found for any nearby stations within the last 10 minutes.',
+                    'message' => 'No observations found for nearby active stations within the fallback time window.',
+                    'data'    => [
+                        'observations' => [],
+                        'pagination'   => null,
+                    ],
+                ]);
+            }
+
+            $where['station_id'] = $selectedStationId;
+        } else {
+            foreach ($recentThresholds as $threshold) {
+                $tempWhere                   = $where;
+                $tempWhere['record_date >='] = $threshold;
+
+                $query = $this->model->where($tempWhere);
+                if (! empty($measureIds)) {
+                    $query = $query->whereIn('measure_id', $measureIds);
+                }
+
+                $observationsCount = $query->countAllResults(true);
+
+                if ($observationsCount > 0) {
+                    $selectedThreshold = $threshold;
+                    break;
+                }
+            }
+
+            if ($selectedThreshold === null) {
+                return $this->respond([
+                    'status'  => false,
+                    'message' => 'No observations found within the fallback time window.',
                     'data'    => [
                         'observations' => [],
                         'pagination'   => null,
@@ -96,19 +155,32 @@ class ObservationsController extends ResourceController
             }
         }
 
+        $where['record_date >='] = $selectedThreshold;
+
         // Determine pagination behavior
         if ($perPage === 'all') {
             // Fetch all observations within last 10 minutes without pagination
-            $observations = $this->model
-                ->where($where)
+            $query = $this->model->where($where);
+            if (! empty($measureIds)) {
+                $query = $query->whereIn('measure_id', $measureIds);
+            }
+            $observations = $query
                 ->orderBy($sortField, $sortOrder)
                 ->findAll();
             $totalObservations = count($observations);
         } else {
             // Paginate with specified perPage
-            $totalObservations = $this->model->where($where)->countAllResults(false);
-            $observations      = $this->model
-                ->where($where)
+            $countQuery = $this->model->where($where);
+            if (! empty($measureIds)) {
+                $countQuery = $countQuery->whereIn('measure_id', $measureIds);
+            }
+            $totalObservations = $countQuery->countAllResults(false);
+
+            $query = $this->model->where($where);
+            if (! empty($measureIds)) {
+                $query = $query->whereIn('measure_id', $measureIds);
+            }
+            $observations      = $query
                 ->orderBy($sortField, $sortOrder)
                 ->paginate((int) $perPage, 'observations', (int) $page);
         }
@@ -134,6 +206,30 @@ class ObservationsController extends ResourceController
         ];
 
         return $this->respond($data);
+    }
+
+    private function buildRecentThresholds(): array
+    {
+        return [
+            date('Y-m-d H:i:s', strtotime('-10 minutes')),
+            date('Y-m-d H:i:s', strtotime('-30 minutes')),
+            date('Y-m-d H:i:s', strtotime('-60 minutes')),
+            date('Y-m-d H:i:s', strtotime('-180 minutes')),
+        ];
+    }
+
+    private function parseMeasureIds($value): array
+    {
+        if ($value === null || $value === '') {
+            return [];
+        }
+
+        $parts = is_array($value) ? $value : explode(',', (string) $value);
+
+        $measureIds = array_map(static fn ($item) => (int) trim((string) $item), $parts);
+        $measureIds = array_filter($measureIds, static fn ($item) => $item > 0);
+
+        return array_values(array_unique($measureIds));
     }
 
     // public function index()

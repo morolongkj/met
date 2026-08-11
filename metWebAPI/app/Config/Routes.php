@@ -22,6 +22,8 @@ $routes->group("api", ["namespace" => "App\Controllers"], function ($routes) {
 
     $routes->get('forecast', 'ForecastController::getForecast');
     
+    $routes->get('notifications/rss', 'NotificationsController::rss');
+    $routes->get('notifications/cap', 'NotificationsController::cap');
     $routes->resource('notifications', [
         'controller' => 'NotificationsController',
     ]);
@@ -31,4 +33,3 @@ $routes->group("api", ["namespace" => "App\Controllers"], function ($routes) {
 $routes->get("cron/manage-log", "BackgroundController::logMyCustomMessage");
 // CLI-only route to run migrations
 $routes->cli('migrate/run', 'MigrateController::run');
-
