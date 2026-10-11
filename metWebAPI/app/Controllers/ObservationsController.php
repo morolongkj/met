@@ -114,9 +114,49 @@ class ObservationsController extends ResourceController
             }
 
             if ($selectedStationId === null) {
+                $fallbackStations = $this->stationModel
+                    ->like('name', 'Mejametalana')
+                    ->orderBy("CASE WHEN status = 'N' THEN 0 ELSE 1 END", 'ASC', false)
+                    ->findAll();
+
+                foreach ($recentThresholds as $threshold) {
+                    $bestStationId    = null;
+                    $bestMeasureCount = -1;
+
+                    foreach ($fallbackStations as $station) {
+                        $tempWhere                   = $where;
+                        $tempWhere['station_id']      = $station['id'];
+                        $tempWhere['record_date >=']  = $threshold;
+
+                        $query = $this->model->where($tempWhere);
+                        if (! empty($measureIds)) {
+                            $query = $query->whereIn('measure_id', $measureIds);
+                        }
+
+                        $stationObservations = $query->findAll();
+                        if (empty($stationObservations)) {
+                            continue;
+                        }
+
+                        $measureCount = count(array_unique(array_column($stationObservations, 'measure_id')));
+                        if ($measureCount > $bestMeasureCount) {
+                            $bestMeasureCount = $measureCount;
+                            $bestStationId    = $station['id'];
+                        }
+                    }
+
+                    if ($bestStationId !== null) {
+                        $selectedStationId = $bestStationId;
+                        $selectedThreshold = $threshold;
+                        break;
+                    }
+                }
+            }
+
+            if ($selectedStationId === null) {
                 return $this->respond([
                     'status'  => false,
-                    'message' => 'No observations found for nearby active stations within the fallback time window.',
+                    'message' => 'No observations found for nearby active stations or the Mejametalana fallback within the fallback time window.',
                     'data'    => [
                         'observations' => [],
                         'pagination'   => null,

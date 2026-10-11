@@ -136,7 +136,7 @@ class StationsController extends ResourceController
 
         // Apply LIKE filter for name
         if (isset($filters['name'])) {
-            $query->like('name', $filters['name']);
+            $query->like('name', $filters['name'], 'after');
         }
 
         // Handle closest station based on latitude and longitude
@@ -156,6 +156,10 @@ class StationsController extends ResourceController
             $sortField = 'distance'; // Use distance for sorting
             $sortOrder = 'ASC';
         }
+
+        // Keep active stations ahead of inactive ones across every page while
+        // preserving the requested sort within each status group.
+        $query->orderBy("CASE WHEN status = 'N' THEN 0 ELSE 1 END", 'ASC', false);
 
         // Determine pagination behavior
         if ($perPage === 'all') {

@@ -47,11 +47,18 @@ $dateTo    = $this->request->getGet('date_to') ?? date('Y-m-d');
                  (6371 * acos(cos(radians($latitude)) * cos(radians(latitude))
                  * cos(radians(longitude) - radians($longitude)) + sin(radians($latitude))
                  * sin(radians(latitude)))) AS distance")
+            ->having('distance <=', 30)
             ->orderBy('distance', 'ASC')
             ->first();
 
         if (! $location) {
-            return $this->failNotFound("No nearby location found.");
+            $location = $this->locationModel
+                ->like('place', 'Maseru', 'after')
+                ->first();
+        }
+
+        if (! $location) {
+            return $this->failNotFound("No nearby location or Maseru fallback found.");
         }
 
         // Get daily forecasts within the date range
