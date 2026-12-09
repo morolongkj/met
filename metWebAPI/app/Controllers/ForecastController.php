@@ -41,6 +41,14 @@ $dateTo    = $this->request->getGet('date_to') ?? date('Y-m-d');
             return $this->fail("Missing required parameters: latitude, longitude, date_from, date_to.");
         }
 
+        if (! is_numeric($latitude) || ! is_numeric($longitude)) {
+            return $this->fail("Parameters latitude and longitude must be numeric.");
+        }
+
+        // Cast to float: these values are interpolated into the distance SQL below
+        $latitude  = (float) $latitude;
+        $longitude = (float) $longitude;
+
         // Find the nearest location using the Haversine formula
         $location = $this->locationModel
             ->select("id, place, latitude, longitude,

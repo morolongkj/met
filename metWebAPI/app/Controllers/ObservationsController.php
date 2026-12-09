@@ -11,6 +11,11 @@ class ObservationsController extends ResourceController
     protected $modelName = 'App\Models\ObservationModel';
     protected $format    = 'json';
 
+    // Default location (Maseru) used when the user has no active station nearby
+    private const DEFAULT_LATITUDE  = -29.306285;
+    private const DEFAULT_LONGITUDE = 27.50219;
+    private const NEARBY_RADIUS_KM  = 30;
+
     // Reference to the model
     protected $stationModel;
     protected $measureModel;
@@ -52,117 +57,36 @@ class ObservationsController extends ResourceController
 
         $recentThresholds = $this->buildRecentThresholds();
 
-        // Handle closest station based on latitude and longitude, but only if station_id is NOT provided
+        // Handle closest station based on latitude and longitude, but only if station_id is NOT provided.
+        // If no active station within the radius has recent data (e.g. the user is outside Lesotho),
+        // repeat the same search from the default Maseru location.
         if (! isset($filters['station_id']) && isset($filters['latitude']) && isset($filters['longitude'])) {
-            $latitude  = $filters['latitude'];
-            $longitude = $filters['longitude'];
+            $match = $this->findNearbyStationWithData(
+                (float) $filters['latitude'],
+                (float) $filters['longitude'],
+                $where,
+                $measureIds,
+                $recentThresholds
+            ) ?? $this->findNearbyStationWithData(
+                self::DEFAULT_LATITUDE,
+                self::DEFAULT_LONGITUDE,
+                $where,
+                $measureIds,
+                $recentThresholds
+            );
 
-            // Get all stations ordered by distance
-            $stations = $this->stationModel
-                ->select("id, name, lat, lng, status,
-            (6371 * acos(
-                cos(radians($latitude)) * cos(radians(lat)) *
-                cos(radians(lng) - radians($longitude)) +
-                sin(radians($latitude)) * sin(radians(lat))
-            )) AS distance")
-                ->having('distance <=', 30)
-                ->orderBy('distance', 'ASC')
-                ->findAll();
-
-            foreach ($recentThresholds as $threshold) {
-                $bestStationId    = null;
-                $bestMeasureCount = -1;
-
-                foreach ($stations as $station) {
-                    if ($station['status'] !== 'N') {
-                        continue;
-                    }
-
-                    $tempWhere                    = $where;
-                    $tempWhere['station_id']      = $station['id'];
-                    $tempWhere['record_date >=']  = $threshold;
-
-                    $query = $this->model->where($tempWhere);
-                    if (! empty($measureIds)) {
-                        $query = $query->whereIn('measure_id', $measureIds);
-                    }
-
-                    $stationObservations = $query->findAll();
-                    $observationsCount   = count($stationObservations);
-
-                    if ($observationsCount > 0) {
-                        if (empty($measureIds)) {
-                            $selectedStationId = $station['id'];
-                            $selectedThreshold = $threshold;
-                            break 2;
-                        }
-
-                        $distinctMeasureCount = count(array_unique(array_column($stationObservations, 'measure_id')));
-
-                        if ($distinctMeasureCount > $bestMeasureCount) {
-                            $bestMeasureCount = $distinctMeasureCount;
-                            $bestStationId    = $station['id'];
-                        }
-                    }
-                }
-
-                if ($bestStationId !== null) {
-                    $selectedStationId = $bestStationId;
-                    $selectedThreshold = $threshold;
-                    break;
-                }
-            }
-
-            if ($selectedStationId === null) {
-                $fallbackStations = $this->stationModel
-                    ->like('name', 'Mejametalana')
-                    ->orderBy("CASE WHEN status = 'N' THEN 0 ELSE 1 END", 'ASC', false)
-                    ->findAll();
-
-                foreach ($recentThresholds as $threshold) {
-                    $bestStationId    = null;
-                    $bestMeasureCount = -1;
-
-                    foreach ($fallbackStations as $station) {
-                        $tempWhere                   = $where;
-                        $tempWhere['station_id']      = $station['id'];
-                        $tempWhere['record_date >=']  = $threshold;
-
-                        $query = $this->model->where($tempWhere);
-                        if (! empty($measureIds)) {
-                            $query = $query->whereIn('measure_id', $measureIds);
-                        }
-
-                        $stationObservations = $query->findAll();
-                        if (empty($stationObservations)) {
-                            continue;
-                        }
-
-                        $measureCount = count(array_unique(array_column($stationObservations, 'measure_id')));
-                        if ($measureCount > $bestMeasureCount) {
-                            $bestMeasureCount = $measureCount;
-                            $bestStationId    = $station['id'];
-                        }
-                    }
-
-                    if ($bestStationId !== null) {
-                        $selectedStationId = $bestStationId;
-                        $selectedThreshold = $threshold;
-                        break;
-                    }
-                }
-            }
-
-            if ($selectedStationId === null) {
+            if ($match === null) {
                 return $this->respond([
                     'status'  => false,
-                    'message' => 'No observations found for nearby active stations or the Mejametalana fallback within the fallback time window.',
+                    'message' => 'No observations found for nearby active stations or the default Maseru location within the fallback time window.',
                     'data'    => [
                         'observations' => [],
                         'pagination'   => null,
                     ],
                 ]);
             }
+
+            [$selectedStationId, $selectedThreshold] = $match;
 
             $where['station_id'] = $selectedStationId;
         } else {
@@ -246,6 +170,69 @@ class ObservationsController extends ResourceController
         ];
 
         return $this->respond($data);
+    }
+
+    /**
+     * Find the active station within NEARBY_RADIUS_KM of the given point that has recent observations,
+     * preferring the most recent threshold, then the station covering the most requested measures,
+     * then the closest station.
+     *
+     * @return array{0: int|string, 1: string}|null [stationId, threshold] or null when nothing matches
+     */
+    private function findNearbyStationWithData(float $latitude, float $longitude, array $where, array $measureIds, array $thresholds): ?array
+    {
+        $stations = $this->stationModel
+            ->select("id, name, lat, lng, status,
+            (6371 * acos(
+                cos(radians($latitude)) * cos(radians(lat)) *
+                cos(radians(lng) - radians($longitude)) +
+                sin(radians($latitude)) * sin(radians(lat))
+            )) AS distance")
+            ->where('status', 'N')
+            ->having('distance <=', self::NEARBY_RADIUS_KM)
+            ->orderBy('distance', 'ASC')
+            ->findAll();
+
+        if (empty($stations)) {
+            return null;
+        }
+
+        foreach ($thresholds as $threshold) {
+            $bestStationId    = null;
+            $bestMeasureCount = -1;
+
+            foreach ($stations as $station) {
+                $tempWhere                   = $where;
+                $tempWhere['station_id']     = $station['id'];
+                $tempWhere['record_date >='] = $threshold;
+
+                $query = $this->model->where($tempWhere);
+                if (! empty($measureIds)) {
+                    $query = $query->whereIn('measure_id', $measureIds);
+                }
+
+                $stationObservations = $query->findAll();
+                if (empty($stationObservations)) {
+                    continue;
+                }
+
+                if (empty($measureIds)) {
+                    return [$station['id'], $threshold];
+                }
+
+                $measureCount = count(array_unique(array_column($stationObservations, 'measure_id')));
+                if ($measureCount > $bestMeasureCount) {
+                    $bestMeasureCount = $measureCount;
+                    $bestStationId    = $station['id'];
+                }
+            }
+
+            if ($bestStationId !== null) {
+                return [$bestStationId, $threshold];
+            }
+        }
+
+        return null;
     }
 
     private function buildRecentThresholds(): array
