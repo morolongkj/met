@@ -5,8 +5,11 @@ use App\Models\DailyForecastModel;
 use App\Models\DistrictModel;
 use App\Models\HourlyForecastModel;
 use App\Models\LocationModel;
+use App\Models\MetDailyForecastModel;
+use App\Models\MetHourlyForecastModel;
 use CodeIgniter\HTTP\ResponseInterface;
 use CodeIgniter\RESTful\ResourceController;
+use Config\MetForecast;
 
 class ForecastController extends ResourceController
 {
@@ -18,6 +21,17 @@ class ForecastController extends ResourceController
     protected $locationModel;
     protected $dailyForecastModel;
     protected $hourlyForecastModel;
+    protected $metDailyForecastModel;
+    protected $metHourlyForecastModel;
+
+    /** Values of the `source` field in forecast responses. */
+    private const SOURCE_OFFICIAL = 'lms';
+    private const SOURCE_MET      = 'met';
+
+    /** Fallback place for requests with no place within 30 km (e.g. outside Lesotho). */
+    private const FALLBACK_PLACE     = 'Maseru';
+    private const FALLBACK_LATITUDE  = -29.31;
+    private const FALLBACK_LONGITUDE = 27.48;
 
     public function __construct()
     {
@@ -25,6 +39,8 @@ class ForecastController extends ResourceController
         $this->locationModel       = new LocationModel();
         $this->dailyForecastModel  = new DailyForecastModel();
         $this->hourlyForecastModel = new HourlyForecastModel();
+        $this->metDailyForecastModel  = new MetDailyForecastModel();
+        $this->metHourlyForecastModel = new MetHourlyForecastModel();
     }
 
     public function getForecast()
@@ -49,71 +65,62 @@ $dateTo    = $this->request->getGet('date_to') ?? date('Y-m-d');
         $latitude  = (float) $latitude;
         $longitude = (float) $longitude;
 
-        // Find the nearest location using the Haversine formula
-        $location = $this->locationModel
+        // Places within 30 km, nearest first (Haversine). LEAST() keeps acos() in
+        // range so a request at a place's exact coordinates does not give NULL.
+        $nearby = $this->locationModel
             ->select("id, place, latitude, longitude,
-                 (6371 * acos(cos(radians($latitude)) * cos(radians(latitude))
+                 (6371 * acos(LEAST(1, cos(radians($latitude)) * cos(radians(latitude))
                  * cos(radians(longitude) - radians($longitude)) + sin(radians($latitude))
-                 * sin(radians(latitude)))) AS distance")
+                 * sin(radians(latitude))))) AS distance")
             ->having('distance <=', 30)
             ->orderBy('distance', 'ASC')
-            ->first();
+            ->findAll(25);
 
-        if (! $location) {
-            $location = $this->locationModel
-                ->like('place', 'Maseru', 'after')
-                ->first();
+        if ($nearby === []) {
+            $maseru = $this->maseruLocation();
+            $nearby = $maseru ? [$maseru] : [];
         }
 
-        if (! $location) {
+        if ($nearby === []) {
             return $this->failNotFound("No nearby location or Maseru fallback found.");
         }
 
-        // Get daily forecasts within the date range
-        $dailyForecasts = $this->dailyForecastModel
-            ->where('location_id', $location['id'])
-            ->where('date >=', $dateFrom)
-            ->where('date <=', $dateTo)
-            ->orderBy('date', 'ASC')
-            ->findAll();
+        // Official forecasts (from the forecasters' CSVs) win; MET Norway fills any
+        // date they do not cover. Each comes from the nearest place that has it:
+        // places also include weather stations, which only have MET data.
+        [$officialLocation, $official] = $this->nearestWith(
+            $nearby,
+            fn (int $id) => $this->officialForecasts($id, $dateFrom, $dateTo),
+        );
+        [$metLocation, $met] = $this->nearestWith(
+            $nearby,
+            fn (int $id) => $this->metForecasts($id, $dateFrom, $dateTo),
+        );
+        $location = $officialLocation ?? $metLocation ?? $nearby[0];
 
-        if (empty($dailyForecasts)) {
+        $dates = array_unique(array_merge(array_keys($official), array_keys($met)));
+        sort($dates);
+
+        if ($dates === []) {
             return $this->failNotFound("No forecast data available for the given date range.");
         }
 
         $forecastData = [];
+        $sourcesUsed  = [];
 
-        foreach ($dailyForecasts as $daily) {
-            // Get hourly forecast for each day
-            $hourlyForecasts = $this->hourlyForecastModel
-                ->where('daily_forecast_id', $daily['id'])
-                ->orderBy('time', 'ASC')
-                ->findAll();
+        foreach ($dates as $date) {
+            $day = $official[$date] ?? $met[$date];
 
-            // Format hourly forecast
-            $hourlyData = [];
-            foreach ($hourlyForecasts as $hourly) {
-                $hourlyData[] = [
-                    'time'        => $hourly['time'],
-                    'temperature' => (float) $hourly['temperature'],
-                    'humidity'    => (int) $hourly['humidity'],
-                    'wind_speed'  => (float) $hourly['wind_speed'],
-                    'weather'     => $hourly['weather'],
-                ];
+            // An official day without hourly rows borrows MET's hourly rows.
+            if ($day['hourly'] === [] && isset($official[$date], $met[$date])) {
+                $day['hourly'] = $met[$date]['hourly'];
             }
 
-            // Format daily forecast
-            $forecastData[] = [
-                'date'        => $daily['date'],
-                'temperature' => [
-                    'min' => (float) $daily['min_temperature'],
-                    'max' => (float) $daily['max_temperature'],
-                ],
-                'humidity'    => (int) $daily['humidity'],
-                'wind_speed'  => (float) $daily['wind_speed'],
-                'weather'     => $daily['weather'],
-                'hourly'      => $hourlyData,
-            ];
+            $sourcesUsed[$day['source']] = true;
+            foreach ($day['hourly'] as $hour) {
+                $sourcesUsed[$hour['source']] = true;
+            }
+            $forecastData[] = $day;
         }
 
         // Final API Response
@@ -124,6 +131,7 @@ $dateTo    = $this->request->getGet('date_to') ?? date('Y-m-d');
                 'longitude' => (float) $location['longitude'],
             ],
             'forecast' => $forecastData,
+            'sources'  => array_keys($sourcesUsed),
             'unit'     => [
                 'temperature' => "Celsius",
                 'wind_speed'  => "km/h",
@@ -131,7 +139,168 @@ $dateTo    = $this->request->getGet('date_to') ?? date('Y-m-d');
             ],
         ];
 
+        if (isset($sourcesUsed[self::SOURCE_MET])) {
+            // Required by MET Norway's data licence.
+            $response['attribution'] = config(MetForecast::class)->attribution;
+        }
+
         return $this->respond($response);
+    }
+
+    /**
+     * The Maseru forecast place: the one named exactly "Maseru" or, failing that,
+     * the place at/nearest Maseru's coordinates (the forecast seeder reuses an
+     * existing place with the same coordinates, e.g. the "Maseru (MOBILE)" station).
+     * As the fallback it is always reported as "Maseru".
+     */
+    private function maseruLocation(): ?array
+    {
+        $location = $this->locationModel->where('place', self::FALLBACK_PLACE)->first();
+
+        if (! $location) {
+            $lat      = self::FALLBACK_LATITUDE;
+            $lng      = self::FALLBACK_LONGITUDE;
+            $location = $this->locationModel
+                ->select("id, place, latitude, longitude,
+                     (6371 * acos(LEAST(1, cos(radians($lat)) * cos(radians(latitude))
+                     * cos(radians(longitude) - radians($lng)) + sin(radians($lat))
+                     * sin(radians(latitude))))) AS distance")
+                ->having('distance <=', 5)
+                ->orderBy('distance', 'ASC')
+                ->first();
+        }
+
+        if ($location) {
+            $location['place'] = self::FALLBACK_PLACE;
+        }
+
+        return $location;
+    }
+
+    /**
+     * First place (nearest first) for which $load returns forecast days.
+     *
+     * @return array{0: ?array, 1: array} [place, days]; [null, []] when none has data.
+     */
+    private function nearestWith(array $places, callable $load): array
+    {
+        foreach ($places as $place) {
+            $days = $load((int) $place['id']);
+            if ($days !== []) {
+                return [$place, $days];
+            }
+        }
+
+        return [null, []];
+    }
+
+    /** @return array<string, array> Official forecast days keyed by date, each with its hourly rows. */
+    private function officialForecasts(int $locationId, string $dateFrom, string $dateTo): array
+    {
+        $days = $this->dailyForecastModel
+            ->where('location_id', $locationId)
+            ->where('date >=', $dateFrom)
+            ->where('date <=', $dateTo)
+            ->orderBy('date', 'ASC')
+            ->findAll();
+
+        $result = [];
+        foreach ($days as $daily) {
+            $hourly = $this->hourlyForecastModel
+                ->where('daily_forecast_id', $daily['id'])
+                ->orderBy('time', 'ASC')
+                ->findAll();
+
+            $result[$daily['date']] = $this->formatDay($daily, $hourly, self::SOURCE_OFFICIAL);
+        }
+
+        return $result;
+    }
+
+    /** @return array<string, array> MET Norway fallback days keyed by date (empty when disabled). */
+    private function metForecasts(int $locationId, string $dateFrom, string $dateTo): array
+    {
+        if (! config(MetForecast::class)->enabled) {
+            return [];
+        }
+
+        try {
+            return $this->loadMetForecasts($locationId, $dateFrom, $dateTo);
+        } catch (\Throwable $e) {
+            // The fallback must never break the official forecast (e.g. migration not run yet).
+            log_message('error', 'MET fallback forecast unavailable: {message}', ['message' => $e->getMessage()]);
+
+            return [];
+        }
+    }
+
+    private function loadMetForecasts(int $locationId, string $dateFrom, string $dateTo): array
+    {
+        $days = $this->metDailyForecastModel
+            ->where('location_id', $locationId)
+            ->where('date >=', $dateFrom)
+            ->where('date <=', $dateTo)
+            ->orderBy('date', 'ASC')
+            ->findAll();
+
+        $hourlyByDay = [];
+        if ($days !== []) {
+            $rows = $this->metHourlyForecastModel
+                ->whereIn('met_daily_forecast_id', array_column($days, 'id'))
+                ->orderBy('time', 'ASC')
+                ->findAll();
+            foreach ($rows as $row) {
+                $hourlyByDay[$row['met_daily_forecast_id']][] = $row;
+            }
+        }
+
+        $result = [];
+        foreach ($days as $daily) {
+            $result[$daily['date']] = $this->formatDay($daily, $hourlyByDay[$daily['id']] ?? [], self::SOURCE_MET);
+        }
+
+        return $result;
+    }
+
+    /** Shapes a daily row and its hourly rows into the API format (same for both sources). */
+    private function formatDay(array $daily, array $hourlyRows, string $source): array
+    {
+        $hourly = [];
+        foreach ($hourlyRows as $hour) {
+            $hourly[] = [
+                'time'        => $hour['time'],
+                'temperature' => $this->toFloat($hour['temperature']),
+                'humidity'    => $this->toInt($hour['humidity']),
+                'wind_speed'  => $this->toFloat($hour['wind_speed']),
+                'weather'     => $hour['weather'],
+                'symbol_code' => $hour['symbol_code'] ?? null,
+                'source'      => $source,
+            ];
+        }
+
+        return [
+            'date'        => $daily['date'],
+            'temperature' => [
+                'min' => $this->toFloat($daily['min_temperature']),
+                'max' => $this->toFloat($daily['max_temperature']),
+            ],
+            'humidity'    => $this->toInt($daily['humidity']),
+            'wind_speed'  => $this->toFloat($daily['wind_speed']),
+            'weather'     => $daily['weather'],
+            'symbol_code' => $daily['symbol_code'] ?? null,
+            'source'      => $source,
+            'hourly'      => $hourly,
+        ];
+    }
+
+    private function toFloat($value): ?float
+    {
+        return $value === null ? null : (float) $value;
+    }
+
+    private function toInt($value): ?int
+    {
+        return $value === null ? null : (int) $value;
     }
 
     // public function getForecast()

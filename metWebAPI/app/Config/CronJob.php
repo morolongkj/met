@@ -138,5 +138,9 @@ class CronJob extends \Daycry\CronJob\Config\CronJob
         // Run daily and hourly forecast seeders daily at 12 AM
         $schedule->command('db:seed DailyForecastSeeder')->named("RunDailyForecastSeeder")->daily('12:00 am');
         $schedule->command('db:seed HourlyForecastSeeder')->named("RunHourlyForecastSeeder")->daily('12:00 am');
+
+        // MET Norway fallback forecast. Runs hourly; locations whose cached forecast
+        // has not expired (MET's Expires header) are skipped, so MET is not over-polled.
+        $schedule->command('forecast:fetch-met')->named("FetchMetForecast")->hourly(15);
     }
 }

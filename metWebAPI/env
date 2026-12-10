@@ -67,3 +67,11 @@
 #--------------------------------------------------------------------
 
 # logger.threshold = 4
+
+#--------------------------------------------------------------------
+# MET NORWAY FALLBACK FORECAST (Config\MetForecast)
+#--------------------------------------------------------------------
+# Required by MET's terms: app name plus a contact email or website.
+# metforecast.userAgent = "LesothoMetApp/1.0 (contact@example.org)"
+# metforecast.enabled = true
+# metforecast.minRefreshMinutes = 60
